@@ -59,6 +59,7 @@ func TestLeaseChurnLeaderMoveRepro(t *testing.T) {
 	payloadBytes := envInt("ETCD_E2E_REPRO_PAYLOAD_BYTES", 4096)
 	warmTTL := int64(envInt("ETCD_E2E_REPRO_WARM_TTL", 120))
 	churnTTL := int64(envInt("ETCD_E2E_REPRO_CHURN_TTL", 30))
+	revokeLeases := envBool("ETCD_E2E_REPRO_REVOKE", true)
 
 	ctx := context.Background()
 	clus, err := e2e.NewEtcdProcessCluster(t, &e2e.EtcdProcessClusterConfig{
@@ -100,14 +101,14 @@ func TestLeaseChurnLeaderMoveRepro(t *testing.T) {
 	for worker := 0; worker < churnWorkers; worker++ {
 		worker := worker
 		g.Go(func() error {
-			return runLeaseChurn(gctx, cli, worker, churnTTL, payloadBytes, stopc)
+			return runLeaseChurn(gctx, cli, worker, churnTTL, payloadBytes, revokeLeases, stopc)
 		})
 	}
 	g.Go(func() error {
 		return runTxnProbe(gctx, cli, stopc, recordLatency)
 	})
 
-	t.Logf("moving leadership %d times while lease churn is active", moveRounds)
+	t.Logf("moving leadership %d times while lease churn is active; revoke=%t", moveRounds, revokeLeases)
 	moveErrors := 0
 	for i := 0; i < moveRounds; i++ {
 		if err := moveLeaderOnce(ctx, t, clus, cli); err != nil {
@@ -131,7 +132,11 @@ func TestLeaseChurnLeaderMoveRepro(t *testing.T) {
 	t.Logf("move leader errors: %d/%d", moveErrors, moveRounds)
 
 	require.Greater(t, delta["etcd_debugging_lease_granted_total"], float64(churnWorkers), "lease churn did not execute enough grant operations")
-	require.Greater(t, delta["etcd_debugging_lease_revoked_total"], float64(churnWorkers), "lease churn did not execute enough revoke operations")
+	if revokeLeases {
+		require.Greater(t, delta["etcd_debugging_lease_revoked_total"], float64(churnWorkers), "lease churn did not execute enough revoke operations")
+	} else {
+		require.Equal(t, float64(0), delta["etcd_debugging_lease_revoked_total"], "lease revoke was disabled but revoke operations were observed")
+	}
 	require.Greater(t, len(latencies), 0, "txn probe did not collect any latencies")
 }
 
@@ -223,7 +228,7 @@ func durationFromSeconds(v float64) time.Duration {
 	return time.Duration(v * float64(time.Second))
 }
 
-func runLeaseChurn(ctx context.Context, cli *clientv3.Client, worker int, ttl int64, payloadBytes int, stopc <-chan struct{}) error {
+func runLeaseChurn(ctx context.Context, cli *clientv3.Client, worker int, ttl int64, payloadBytes int, revokeLeases bool, stopc <-chan struct{}) error {
 	rng := rand.New(rand.NewSource(time.Now().UnixNano() + int64(worker)))
 	for i := 0; ; i++ {
 		select {
@@ -260,6 +265,9 @@ func runLeaseChurn(ctx context.Context, cli *clientv3.Client, worker int, ttl in
 				return ctx.Err()
 			}
 			time.Sleep(50 * time.Millisecond)
+			continue
+		}
+		if !revokeLeases {
 			continue
 		}
 
@@ -441,4 +449,19 @@ func envInt(name string, def int) int {
 		return def
 	}
 	return v
+}
+
+func envBool(name string, def bool) bool {
+	raw := strings.TrimSpace(strings.ToLower(os.Getenv(name)))
+	if raw == "" {
+		return def
+	}
+	switch raw {
+	case "1", "true", "t", "yes", "y", "on":
+		return true
+	case "0", "false", "f", "no", "n", "off":
+		return false
+	default:
+		return def
+	}
 }

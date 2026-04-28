@@ -138,6 +138,7 @@ ETCD_E2E_REPRO_MOVE_ROUNDS=8
 ETCD_E2E_REPRO_PAYLOAD_BYTES=4096
 ETCD_E2E_REPRO_WARM_TTL=120
 ETCD_E2E_REPRO_CHURN_TTL=30
+ETCD_E2E_REPRO_REVOKE=true
 ```
 
 ## 已验证的 smoke 结果
@@ -285,6 +286,134 @@ raft proposal dropped
 - 本地没有复现出 peer RTT 秒级上升，`peer_rtt_avg` 只有约 400µs，peer failure 为 0。
 - GC 指标很低，`gc_pause_avg` 约 49µs，`gc_cpu_fraction_after` 约 0.000309；这轮不支持“peer RTT 上升由 GC pause 直接导致”。
 - 如果线上 peer RTT 同期到 3s+，更可能还叠加了线上环境的 CPU 调度、cgroup throttling、真实网络/conntrack、宿主机抖动，或者 probe handler 被进程级延迟影响。
+
+### Revoke 对照与 p99 秒级验证
+
+为了区分 `Grant/Put + leader move` 本身和 `Revoke/DeleteRange` 的额外影响，测试增加了开关：
+
+```bash
+ETCD_E2E_REPRO_REVOKE=false
+```
+
+同样参数下先跑无 Revoke 对照：
+
+```bash
+ETCD_E2E_REPRO_LEASE_RAFT=1 \
+ETCD_E2E_REPRO_REVOKE=false \
+ETCD_E2E_REPRO_MOVE_ROUNDS=30 \
+GOTOOLCHAIN=local GOCACHE=/tmp/etcd-go-build \
+/opt/homebrew/Cellar/go@1.21/1.21.13_1/libexec/bin/go test ./e2e \
+  -run TestLeaseChurnLeaderMoveRepro -count=1 -v
+```
+
+结果：
+
+```text
+metrics delta:
+etcd_debugging_lease_granted_total=4740
+etcd_debugging_lease_revoked_total=0
+etcd_debugging_mvcc_total_put_size_in_bytes=28580142
+etcd_mvcc_delete_total=0
+etcd_mvcc_put_total=6209
+etcd_server_leader_changes_seen_total=90
+etcd_server_proposals_applied_total=11039
+etcd_server_proposals_committed_total=11040
+
+txn probe latency:
+samples=524
+min=178.375µs
+p50=11.816708ms
+p95=38.796042ms
+p99=87.012875ms
+max=7.001682916s
+```
+
+同样参数下开启 Revoke：
+
+```bash
+ETCD_E2E_REPRO_LEASE_RAFT=1 \
+ETCD_E2E_REPRO_REVOKE=true \
+ETCD_E2E_REPRO_MOVE_ROUNDS=30 \
+GOTOOLCHAIN=local GOCACHE=/tmp/etcd-go-build \
+/opt/homebrew/Cellar/go@1.21/1.21.13_1/libexec/bin/go test ./e2e \
+  -run TestLeaseChurnLeaderMoveRepro -count=1 -v
+```
+
+结果：
+
+```text
+metrics delta:
+etcd_debugging_lease_granted_total=2415
+etcd_debugging_lease_revoked_total=2343
+etcd_debugging_mvcc_total_put_size_in_bytes=14520144
+etcd_mvcc_delete_total=2343
+etcd_mvcc_put_total=4719
+etcd_server_leader_changes_seen_total=90
+etcd_server_proposals_applied_total=9567
+etcd_server_proposals_committed_total=9567
+
+txn probe latency:
+samples=795
+min=201.541µs
+p50=12.438917ms
+p95=33.974708ms
+p99=55.811875ms
+max=7.0011825s
+```
+
+这两轮说明：在 `8 workers / 4KB payload / 30 move rounds` 下，Revoke 和无 Revoke 都能制造 timeout / `raft proposal dropped` / max 7s 尖刺，但慢样本占比不足 1%，所以 p99 仍在几十毫秒级。
+
+继续放大 Revoke 压力：
+
+```bash
+ETCD_E2E_REPRO_LEASE_RAFT=1 \
+ETCD_E2E_REPRO_REVOKE=true \
+ETCD_E2E_REPRO_CHURN_WORKERS=32 \
+ETCD_E2E_REPRO_MOVE_ROUNDS=30 \
+ETCD_E2E_REPRO_PAYLOAD_BYTES=8192 \
+GOTOOLCHAIN=local GOCACHE=/tmp/etcd-go-build \
+/opt/homebrew/Cellar/go@1.21/1.21.13_1/libexec/bin/go test ./e2e \
+  -run TestLeaseChurnLeaderMoveRepro -count=1 -v
+```
+
+结果：
+
+```text
+metrics delta:
+etcd_debugging_lease_granted_total=6099
+etcd_debugging_lease_revoked_total=5813
+etcd_debugging_mvcc_total_put_size_in_bytes=72689169
+etcd_mvcc_delete_total=5813
+etcd_mvcc_put_total=6486
+etcd_server_leader_changes_seen_total=90
+etcd_server_proposals_applied_total=18488
+etcd_server_proposals_committed_total=18489
+
+derived metrics:
+peer_rtt_samples=24
+peer_rtt_avg=361.459µs
+gc_pause_samples=50
+gc_pause_avg=69.899µs
+gc_cpu_fraction_after=0.000387
+peer_sent_failures_delta=0
+peer_received_failures_delta=0
+
+txn probe latency:
+samples=208
+min=188.291µs
+p50=37.943375ms
+p95=83.960875ms
+p99=7.000394708s
+max=7.000613s
+```
+
+结论：
+
+- p99 可以打到秒级，但需要更高 Revoke 并发和更大 payload，让超时/慢事务样本占比超过 1%。
+- 在普通 `8 workers / 4KB` 负载下，p99 没到秒级，只有 max 到 7s。
+- 无 Revoke 对照也会因为 leader move + Grant/Put 出现 timeout 和 max 7s，说明 leader churn 本身已经足够制造尖刺。
+- Revoke 放大后，MVCC delete、lease revoke、backend 写入和 apply 压力更高，最终能把 p99 推到秒级。
+- 这几轮里 peer RTT 仍未秒级，GC 也不高，因此本地 p99 秒级主要对应的是 request/raft/apply 层面抖动，不是 GC pause 或 peer RTT 直接抬升。
 
 ## 推测
 
